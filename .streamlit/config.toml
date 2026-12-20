@@ -1,0 +1,11 @@
+[server]
+headless = true
+maxUploadSize = 25
+enableCORS = false
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"

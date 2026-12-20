@@ -1,0 +1,40 @@
+# PDF Contact Redactor
+
+Streamlit app that removes phone numbers and email addresses from **text PDFs**, then stamps a light logo watermark on every page.
+
+Scanned / image-only PDFs are not supported yet.
+
+## Why this works across layouts
+
+The tool does not look for labels such as `Phone:` or a fixed resume header. For every page it:
+
+1. Reads the character stream and glyph boxes.
+2. Finds emails with a fixed pattern, including spaced and `[at]` / `[dot]` forms.
+3. Finds phone numbers with Google's libphonenumber plus an Indian mobile fallback.
+4. Maps each match back to the original glyphs, even when the PDF stored the text in pieces.
+5. Permanently deletes those glyphs (true redaction, not a visual overlay).
+6. Draws a faint logo on each page.
+
+Years, PIN codes, websites, and other non-contact text are left in place.
+
+## Run
+
+```bash
+cd pdf-redactor
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+Upload a PDF, click **Redact and watermark**, then download the result. You can also click **Try a sample PDF** to see the flow without uploading a file.
+
+## Deploy
+
+This app is set up for [Streamlit Community Cloud](https://share.streamlit.io), which hosts it for free from a GitHub repository. Use `app.py` as the entrypoint and Python 3.12.
+
+## Tests
+
+```bash
+pytest -q
+```
