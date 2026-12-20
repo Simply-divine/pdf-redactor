@@ -1,6 +1,6 @@
 # PDF Contact Redactor
 
-Streamlit app that removes phone numbers and email addresses from **text PDFs**, then stamps a light logo watermark on every page.
+Streamlit app that removes phone numbers and email addresses from **text PDFs**, stamps a light logo watermark on every page, and appends Present CTC, Expected CTC, and Notice Period from a candidate Excel sheet.
 
 Scanned / image-only PDFs are not supported yet.
 
@@ -27,7 +27,7 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Upload a PDF, click **Redact and watermark**, then download the result. You can also click **Try a sample PDF** to see the flow without uploading a file.
+Upload one or more PDFs and the candidate Excel sheet (`assets/Candidate details.xlsx` shows the required columns), click **Redact and watermark**, then download each result or a zip of all successful files. Output PDFs keep the original file names. You can also click **Try sample PDFs** to see the flow without uploading a file. The default watermark opacity is 0.10.
 
 ## Deploy
 

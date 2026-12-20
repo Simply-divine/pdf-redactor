@@ -1,10 +1,15 @@
-"""Streamlit app: upload a text PDF, redact contact details, download the result."""
+"""Streamlit app: upload text PDFs and a candidate Excel sheet, then download the results."""
 
 from __future__ import annotations
 
+import io
+import zipfile
+
 import pymupdf as fitz
 import streamlit as st
+from openpyxl import Workbook
 
+from candidates import load_candidate_sheet, match_candidate
 from redactor import (
     ScannedPdfError,
     extract_text,
@@ -13,12 +18,22 @@ from redactor import (
     render_page_png,
 )
 
+DEFAULT_OPACITY = 0.10
 
-def make_sample_pdf() -> bytes:
+
+def pdf_page_count(pdf_bytes: bytes) -> int:
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        return len(doc)
+    finally:
+        doc.close()
+
+
+def make_sample_pdf(label: str = "Sample Candidate") -> bytes:
     doc = fitz.open()
     page = doc.new_page()
     lines = [
-        "Sample Candidate",
+        label,
         "Email: alex.sample@example.com",
         "Mobile: +91 98765 43210",
         "Alt phone: (415) 555-2671",
@@ -29,17 +44,67 @@ def make_sample_pdf() -> bytes:
     for line in lines:
         page.insert_text((72, y), line, fontsize=12)
         y += 22
+    page.insert_text((72, 800), f"{label}  |  Page 1", fontsize=9)
+
+    page2 = doc.new_page()
+    page2.insert_text((72, 72), "Experience", fontsize=12)
+    page2.insert_text((72, 98), "Sample project work ends here, with space left below.", fontsize=12)
+    page2.insert_text((72, 800), f"{label}  |  Page 2", fontsize=9)
     data = doc.tobytes()
     doc.close()
     return data
+
+
+def make_sample_excel() -> bytes:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["Candidate Name", "Total Experience", "Present CTC", "Expected CTC", "Notice Period"])
+    sheet.append(["Sample Candidate One", "6 years", "12 LPA", "16 LPA", "30 days"])
+    sheet.append(["Sample Candidate Two", "8 years", "18 LPA", "22 LPA", "60 days"])
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+def unique_download_name(source_name: str, used: set[str]) -> str:
+    name = source_name if source_name.lower().endswith(".pdf") else f"{source_name}.pdf"
+    if name not in used:
+        used.add(name)
+        return name
+    stem = name.rsplit(".", 1)[0] or "document"
+    index = 2
+    candidate = f"{stem}_{index}.pdf"
+    while candidate in used:
+        index += 1
+        candidate = f"{stem}_{index}.pdf"
+    used.add(candidate)
+    return candidate
+
+
+def zip_results(results: list[dict]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for item in results:
+            if item.get("bytes"):
+                archive.writestr(item["name"], item["bytes"])
+    return buffer.getvalue()
+
+
+def batch_key(files: list[tuple[str, bytes]], excel_bytes: bytes | None) -> str:
+    parts = [f"{name}:{len(data)}" for name, data in files]
+    if excel_bytes is not None:
+        parts.append(f"excel:{len(excel_bytes)}")
+    return "|".join(parts)
+
 
 st.set_page_config(page_title="PDF Contact Redactor", page_icon="📄", layout="wide")
 
 st.title("PDF Contact Redactor")
 st.write(
-    "Upload a text PDF. Phone numbers and email addresses are removed from the "
-    "file, and a light logo watermark is added to every page. Scanned PDFs are "
-    "not supported yet."
+    "Upload one or more text PDFs and the candidate Excel sheet. Phone numbers and "
+    "email addresses are removed from each file, a light logo watermark is added, "
+    "and Present CTC, Expected CTC, and Notice Period are written at the end of "
+    "each matched CV. Scanned PDFs are not supported yet."
 )
 st.caption("Files are processed in memory for this session and are not stored.")
 
@@ -51,111 +116,244 @@ with st.sidebar:
         index=0,
         help="Used for numbers written without a country code.",
     )
-    opacity = st.slider("Watermark opacity", min_value=0.06, max_value=0.35, value=0.16, step=0.01)
+    opacity = st.slider(
+        "Watermark opacity",
+        min_value=0.06,
+        max_value=0.35,
+        value=DEFAULT_OPACITY,
+        step=0.01,
+    )
     custom_logo = st.file_uploader("Custom logo (optional)", type=["png", "jpg", "jpeg", "webp"])
     st.caption("If no logo is uploaded, the default Transcend logo is used.")
 
-uploaded = st.file_uploader("Upload a text PDF", type=["pdf"])
-use_sample = st.button("Try a sample PDF")
+uploaded_files = st.file_uploader(
+    "Upload text PDFs",
+    type=["pdf"],
+    accept_multiple_files=True,
+)
+excel_file = st.file_uploader(
+    "Upload candidate Excel sheet",
+    type=["xlsx"],
+    help="Use the columns Candidate Name, Total Experience, Present CTC, Expected CTC, Notice Period.",
+)
+use_sample = st.button("Try sample PDFs")
 if use_sample:
-    st.session_state["sample_pdf"] = make_sample_pdf()
-    st.session_state.pop("result", None)
+    st.session_state["sample_pdfs"] = [
+        ("sample_one.pdf", make_sample_pdf("Sample Candidate One")),
+        ("sample_two.pdf", make_sample_pdf("Sample Candidate Two")),
+    ]
+    st.session_state["sample_excel"] = make_sample_excel()
+    st.session_state.pop("results", None)
 
-if uploaded:
-    pdf_bytes = uploaded.getvalue()
-    source_name = uploaded.name
-elif st.session_state.get("sample_pdf"):
-    pdf_bytes = st.session_state["sample_pdf"]
-    source_name = "sample.pdf"
-else:
-    st.info("Choose a PDF to begin.")
+sources: list[tuple[str, bytes]] = []
+excel_bytes: bytes | None = None
+if uploaded_files:
+    sources = [(uploaded.name, uploaded.getvalue()) for uploaded in uploaded_files]
+    st.session_state.pop("sample_pdfs", None)
+elif st.session_state.get("sample_pdfs"):
+    sources = list(st.session_state["sample_pdfs"])
+
+if excel_file:
+    excel_bytes = excel_file.getvalue()
+    st.session_state.pop("sample_excel", None)
+elif st.session_state.get("sample_excel") and not uploaded_files:
+    excel_bytes = st.session_state["sample_excel"]
+
+if not sources:
+    st.info("Choose one or more PDFs to begin.")
     st.stop()
-
-logo_bytes = custom_logo.getvalue() if custom_logo else load_default_logo()
+if not excel_bytes:
+    st.info("Upload the candidate Excel sheet to begin.")
+    st.stop()
 
 try:
-    original_preview = render_page_png(pdf_bytes, 0)
+    candidates = load_candidate_sheet(excel_bytes)
 except Exception as exc:
-    st.error(f"Could not read this PDF: {exc}")
+    st.error(f"Could not read the Excel sheet: {exc}")
     st.stop()
+
+st.write(f"{len(sources)} PDF(s) and {len(candidates)} candidate row(s) ready.")
+logo_bytes = custom_logo.getvalue() if custom_logo else load_default_logo()
+current_key = batch_key(sources, excel_bytes)
+
+preview_labels = [f"{index}. {name}" for index, (name, _) in enumerate(sources, start=1)]
+preview_label = st.selectbox("Preview file", options=preview_labels)
+preview_index = preview_labels.index(preview_label)
+preview_name, preview_bytes = sources[preview_index]
+
+stored = st.session_state.get("results")
+preview_result = None
+if stored and stored.get("batch_key") == current_key:
+    items = stored.get("items") or []
+    if preview_index < len(items):
+        preview_result = items[preview_index]
+
+try:
+    original_pages = pdf_page_count(preview_bytes)
+except Exception as exc:
+    st.error(f"Could not read {preview_name}: {exc}")
+    st.stop()
+
+processed_pages = original_pages
+if preview_result and preview_result.get("report"):
+    processed_pages = preview_result["report"].pages
+page_count = max(original_pages, processed_pages, 1)
+default_page = 0
+if preview_result and preview_result.get("report") and preview_result["report"].details_page >= 0:
+    default_page = preview_result["report"].details_page
+page_labels = [f"Page {index}" for index in range(1, page_count + 1)]
+page_label = st.selectbox(
+    "Preview page",
+    options=page_labels,
+    index=min(default_page, page_count - 1),
+    key=f"preview-page-{current_key}-{preview_index}-{bool(preview_result and preview_result.get('bytes'))}",
+)
+preview_page = page_labels.index(page_label)
 
 col_in, col_out = st.columns(2)
 with col_in:
-    st.subheader("Original (page 1)")
-    st.image(original_preview, use_container_width=True)
+    if preview_page < original_pages:
+        st.subheader(f"Original (page {preview_page + 1})")
+        st.image(render_page_png(preview_bytes, preview_page), use_container_width=True)
+    else:
+        st.subheader("Original")
+        st.info("This page was added while writing CTC details.")
 
 process = st.button("Redact and watermark", type="primary")
-if not process and "result" not in st.session_state:
+stored = st.session_state.get("results")
+if not process and (not stored or stored.get("batch_key") != current_key):
     st.stop()
 
 if process:
-    with st.spinner("Removing contact details and adding the watermark..."):
+    results: list[dict] = []
+    used_names: set[str] = set()
+    progress = st.progress(0, text="Removing contact details, adding CTC details, and watermarking...")
+    for index, (source_name, pdf_bytes) in enumerate(sources, start=1):
+        progress.progress(index / len(sources), text=f"Processing {source_name}...")
+        item: dict = {"source_name": source_name}
         try:
+            resume_text = extract_text(pdf_bytes)
+            matched = match_candidate(resume_text, source_name, candidates)
+            details = None
+            if matched:
+                details = {
+                    "name": matched.name,
+                    "present_ctc": matched.present_ctc,
+                    "expected_ctc": matched.expected_ctc,
+                    "notice_period": matched.notice_period,
+                }
             out_bytes, report = process_pdf(
                 pdf_bytes,
                 logo_bytes=logo_bytes,
                 default_region=default_region,
                 watermark_opacity=opacity,
+                candidate_details=details,
+            )
+            if not matched:
+                report.warnings.append(
+                    "No Excel candidate name matched this resume, so CTC details were not added."
+                )
+            item.update(
+                {
+                    "bytes": out_bytes,
+                    "report": report,
+                    "name": unique_download_name(source_name, used_names),
+                    "matched_name": matched.name if matched else "",
+                }
             )
         except ScannedPdfError as exc:
-            st.error(str(exc))
-            st.stop()
+            item["error"] = str(exc)
         except Exception as exc:
-            st.error(f"Could not process this PDF: {exc}")
-            st.stop()
-    st.session_state["result"] = {
-        "bytes": out_bytes,
-        "report": report,
-        "name": source_name.rsplit(".", 1)[0] + "_redacted.pdf",
-        "source_name": source_name,
-    }
+            item["error"] = f"Could not process this PDF: {exc}"
+        results.append(item)
+    progress.empty()
+    st.session_state["results"] = {"batch_key": current_key, "items": results}
+    st.rerun()
 
-result = st.session_state.get("result")
-if not result or result.get("source_name") != source_name:
+stored = st.session_state.get("results")
+if not stored or stored.get("batch_key") != current_key:
     st.stop()
 
-out_bytes = result["bytes"]
-report = result["report"]
+results = stored["items"]
+preview_result = results[preview_index] if preview_index < len(results) else None
+if preview_result and preview_result.get("bytes"):
+    processed_page = min(preview_page, preview_result["report"].pages - 1)
+    with col_out:
+        st.subheader(f"Processed (page {processed_page + 1})")
+        st.image(render_page_png(preview_result["bytes"], processed_page), use_container_width=True)
+elif preview_result and preview_result.get("error"):
+    with col_out:
+        st.subheader("Processed")
+        st.error(preview_result["error"])
 
-with col_out:
-    st.subheader("Redacted (page 1)")
-    st.image(render_page_png(out_bytes, 0), use_container_width=True)
+ok_items = [item for item in results if item.get("bytes")]
+failed_items = [item for item in results if item.get("error")]
 
-st.success(
-    f"Removed {len(report.emails)} email(s) and {len(report.phones)} phone number(s) "
-    f"across {report.pages} page(s)."
-)
+if ok_items:
+    total_emails = sum(len(item["report"].emails) for item in ok_items)
+    total_phones = sum(len(item["report"].phones) for item in ok_items)
+    matched_count = sum(1 for item in ok_items if item["report"].details_added)
+    st.success(
+        f"Processed {len(ok_items)} PDF(s). Removed {total_emails} email(s) and "
+        f"{total_phones} phone number(s). Added CTC details to {matched_count} CV(s)."
+    )
+if failed_items:
+    st.warning(f"{len(failed_items)} PDF(s) could not be processed.")
 
-left, right = st.columns(2)
-with left:
-    st.markdown("**Emails removed**")
-    if report.emails:
-        for email in report.emails:
-            st.write(f"- {email}")
-    else:
-        st.write("None found")
-with right:
-    st.markdown("**Phone numbers removed**")
-    if report.phones:
-        for phone in report.phones:
-            st.write(f"- {phone}")
-    else:
-        st.write("None found")
+if len(ok_items) > 1:
+    st.download_button(
+        "Download all processed PDFs",
+        data=zip_results(ok_items),
+        file_name="processed_pdfs.zip",
+        mime="application/zip",
+        type="primary",
+    )
 
-leftover = extract_text(out_bytes)
-remaining_hits = [value for value in (report.emails + report.phones) if value and value in leftover]
-if remaining_hits:
-    st.warning("Some matched strings are still present in extracted text. Please review the download.")
-else:
-    st.caption("Extracted text from the output no longer contains the matched emails or phone numbers.")
+for item in results:
+    with st.expander(item["source_name"], expanded=len(results) == 1):
+        if item.get("error"):
+            st.error(item["error"])
+            continue
 
-for warning in report.warnings:
-    st.warning(warning)
+        report = item["report"]
+        if item.get("matched_name"):
+            st.write(f"Matched candidate: {item['matched_name']}")
+        st.write(
+            f"Removed {len(report.emails)} email(s) and {len(report.phones)} phone number(s) "
+            f"across {report.pages} page(s)."
+        )
+        left, right = st.columns(2)
+        with left:
+            st.markdown("**Emails removed**")
+            if report.emails:
+                for email in report.emails:
+                    st.write(f"- {email}")
+            else:
+                st.write("None found")
+        with right:
+            st.markdown("**Phone numbers removed**")
+            if report.phones:
+                for phone in report.phones:
+                    st.write(f"- {phone}")
+            else:
+                st.write("None found")
 
-st.download_button(
-    "Download redacted PDF",
-    data=out_bytes,
-    file_name=result["name"],
-    mime="application/pdf",
-    type="primary",
-)
+        leftover = extract_text(item["bytes"])
+        remaining_hits = [
+            value for value in (report.emails + report.phones) if value and value in leftover
+        ]
+        if remaining_hits:
+            st.warning("Some matched strings are still present in extracted text. Please review the download.")
+        else:
+            st.caption("Extracted text from the output no longer contains the matched emails or phone numbers.")
+
+        for warning in report.warnings:
+            st.warning(warning)
+
+        st.download_button(
+            f"Download {item['name']}",
+            data=item["bytes"],
+            file_name=item["name"],
+            mime="application/pdf",
+            key=f"download-{item['name']}",
+        )

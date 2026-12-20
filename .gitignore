@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 .DS_Store
 .streamlit/secrets.toml
+assets/redacted_pdfs/
+assets/*.zip

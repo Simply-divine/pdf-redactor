@@ -111,6 +111,9 @@ class RedactionReport:
     text_chars: int
     likely_scanned: bool
     warnings: list[str] = field(default_factory=list)
+    candidate_name: str = ""
+    details_added: bool = False
+    details_page: int = -1
 
 
 class ScannedPdfError(ValueError):
@@ -617,15 +620,120 @@ def load_default_logo() -> bytes:
     return DEFAULT_LOGO_PATH.read_bytes()
 
 
+HEADER_MARGIN = 42.0
+FOOTER_ZONE = 60.0
+EDGE_MARGIN = 36.0
+
+
+def _normalize_furniture(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
+def _is_page_furniture(page: fitz.Page, block: tuple, furniture: set[str]) -> bool:
+    text = str(block[4] or "").strip()
+    if not text:
+        return True
+    y0, y1 = float(block[1]), float(block[3])
+    height = page.rect.height
+    in_header = y1 <= HEADER_MARGIN
+    in_footer = y0 >= height - FOOTER_ZONE
+    if not in_header and not in_footer:
+        return False
+    normalized = _normalize_furniture(text)
+    if normalized in furniture:
+        return True
+    if re.search(r"\bpage\s*\d+\b", normalized):
+        return True
+    return len(text) <= 90 and (y1 <= EDGE_MARGIN or y0 >= height - EDGE_MARGIN)
+
+
+def _running_furniture(doc: fitz.Document) -> set[str]:
+    counts: dict[str, int] = {}
+    for page in doc:
+        height = page.rect.height
+        seen: set[str] = set()
+        for block in page.get_text("blocks") or []:
+            if len(block) < 5:
+                continue
+            text = _normalize_furniture(str(block[4] or ""))
+            if not text:
+                continue
+            y0, y1 = float(block[1]), float(block[3])
+            if y1 <= HEADER_MARGIN or y0 >= height - FOOTER_ZONE:
+                seen.add(text)
+        for text in seen:
+            counts[text] = counts.get(text, 0) + 1
+    return {text for text, count in counts.items() if count >= 2}
+
+
+def _footer_top(page: fitz.Page, furniture: set[str]) -> float:
+    height = page.rect.height
+    top = height - EDGE_MARGIN
+    for block in page.get_text("blocks") or []:
+        if len(block) < 5:
+            continue
+        if _is_page_furniture(page, block, furniture) and float(block[1]) >= height - FOOTER_ZONE:
+            top = min(top, float(block[1]) - 8)
+    return top
+
+
+def _page_content_bottom(page: fitz.Page, furniture: set[str]) -> float:
+    max_y = 56.0
+    for block in page.get_text("blocks") or []:
+        if len(block) < 5 or _is_page_furniture(page, block, furniture):
+            continue
+        max_y = max(max_y, float(block[3]))
+
+    try:
+        image_infos = page.get_image_info()
+    except Exception:
+        image_infos = []
+    height = page.rect.height
+    for info in image_infos:
+        bbox = info.get("bbox")
+        if not bbox or len(bbox) < 4:
+            continue
+        y0, y1 = float(bbox[1]), float(bbox[3])
+        if y1 <= HEADER_MARGIN or y0 >= height - EDGE_MARGIN:
+            continue
+        max_y = max(max_y, y1)
+    return max_y
+
+
+def _append_candidate_details(doc: fitz.Document, details: dict[str, str]) -> int:
+    lines = [
+        f"Present CTC: {details.get('present_ctc') or '-'}",
+        f"Expected CTC: {details.get('expected_ctc') or '-'}",
+        f"Notice Period: {details.get('notice_period') or '-'}",
+    ]
+    furniture = _running_furniture(doc)
+    page = doc[-1]
+    max_y = _page_content_bottom(page, furniture)
+    start_y = max_y + 24
+    text_bottom = start_y + 20 + (16 * (len(lines) - 1)) + 12
+    if text_bottom > _footer_top(page, furniture):
+        page = doc.new_page(width=page.rect.width, height=page.rect.height)
+        y = 72.0
+    else:
+        y = start_y
+    page.insert_text((72, y), "Candidate details", fontsize=12)
+    y += 20
+    for line in lines:
+        page.insert_text((72, y), line, fontsize=11)
+        y += 16
+    return page.number
+
+
 def process_pdf(
     pdf_bytes: bytes,
     *,
     logo_bytes: bytes | None = None,
     default_region: str = "IN",
-    watermark_opacity: float = 0.16,
+    watermark_opacity: float = 0.10,
     allow_scanned: bool = False,
+    candidate_details: dict[str, str] | None = None,
 ) -> tuple[bytes, RedactionReport]:
-    """Redact emails/phones and stamp a light logo watermark.
+    """Redact emails/phones, append CTC details, and stamp a light logo watermark.
 
     Returns the modified PDF bytes and a report of what was removed.
     """
@@ -652,6 +760,14 @@ def process_pdf(
             all_matches.extend(matches)
             redaction_count += _redact_page(page, matches)
 
+        details_added = False
+        candidate_name = ""
+        details_page = -1
+        if candidate_details:
+            details_page = _append_candidate_details(doc, candidate_details)
+            details_added = True
+            candidate_name = candidate_details.get("name") or ""
+
         logo = logo_bytes if logo_bytes is not None else load_default_logo()
         watermark = prepare_watermark_png(logo, opacity=watermark_opacity)
         _apply_watermark(doc, watermark)
@@ -667,6 +783,9 @@ def process_pdf(
             text_chars=text_chars,
             likely_scanned=likely_scanned,
             warnings=warnings,
+            candidate_name=candidate_name,
+            details_added=details_added,
+            details_page=details_page,
         )
         out = doc.tobytes(garbage=4, deflate=True, clean=True)
         return out, report
