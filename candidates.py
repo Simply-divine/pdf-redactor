@@ -10,6 +10,7 @@ from openpyxl import load_workbook
 
 HEADER_ALIASES = {
     "candidate_name": {"candidate name", "name", "candidate"},
+    "total_experience": {"total experience", "experience", "work experience"},
     "present_ctc": {"present ctc", "current ctc", "ctc"},
     "expected_ctc": {"expected ctc"},
     "notice_period": {"notice period", "notice"},
@@ -22,6 +23,7 @@ class CandidateDetails:
     present_ctc: str
     expected_ctc: str
     notice_period: str
+    total_experience: str = ""
 
 
 def _cell_text(value: object) -> str:
@@ -127,6 +129,7 @@ def load_candidate_sheet(excel_bytes: bytes) -> list[CandidateDetails]:
             candidates.append(
                 CandidateDetails(
                     name=name,
+                    total_experience=_cell_text(row[columns["total_experience"]] if "total_experience" in columns and columns["total_experience"] < len(row) else ""),
                     present_ctc=_cell_text(row[columns["present_ctc"]] if columns["present_ctc"] < len(row) else ""),
                     expected_ctc=_cell_text(row[columns["expected_ctc"]] if columns["expected_ctc"] < len(row) else ""),
                     notice_period=_cell_text(row[columns["notice_period"]] if columns["notice_period"] < len(row) else ""),

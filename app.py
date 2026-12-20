@@ -10,6 +10,7 @@ import streamlit as st
 from openpyxl import Workbook
 
 from candidates import load_candidate_sheet, match_candidate
+from candidate_extractor import extract_candidate_ai, build_candidate_workbook
 from redactor import (
     ScannedPdfError,
     extract_text,
@@ -108,6 +109,7 @@ st.write(
 )
 st.caption("Files are processed in memory for this session and are not stored.")
 
+
 with st.sidebar:
     st.header("Settings")
     default_region = st.selectbox(
@@ -131,6 +133,7 @@ uploaded_files = st.file_uploader(
     type=["pdf"],
     accept_multiple_files=True,
 )
+
 excel_file = st.file_uploader(
     "Upload candidate Excel sheet",
     type=["xlsx"],
@@ -171,6 +174,83 @@ try:
 except Exception as exc:
     st.error(f"Could not read the Excel sheet: {exc}")
     st.stop()
+
+with st.expander("Resume PDF → Candidate Excel", expanded=True):
+    st.write(
+        "Generate two candidate workbooks from the uploaded PDFs and the candidate CTC Excel sheet. "
+        "The CTC sheet supplies Total Experience, Annual Salary (Present CTC), Expected CTC, "
+        "and Notice Period for candidates matched by name."
+    )
+    try:
+        extraction_api_key = st.secrets["OPENAI_API_KEY"]
+    except Exception:
+        extraction_api_key = ""
+
+    if st.button("Generate two Excel files", type="primary", key="extract-candidate-details"):
+        if not extraction_api_key or not str(extraction_api_key).strip():
+            st.error("OpenAI API key is not configured. Please contact the application administrator.")
+        else:
+            extracted_records = []
+            extraction_errors = []
+            for uploaded_name, uploaded_bytes in sources:
+                try:
+                    record = extract_candidate_ai(
+                        uploaded_bytes, uploaded_name, str(extraction_api_key), "gpt-4o-mini"
+                    )
+                    # Enrich the resume extraction with the matching row from the uploaded CTC sheet.
+                    resume_text = extract_text(uploaded_bytes)
+                    matched_ctc = match_candidate(resume_text, uploaded_name, candidates)
+                    if matched_ctc:
+                        record.candidate_name = matched_ctc.name or record.candidate_name
+                        record.total_experience = matched_ctc.total_experience or record.total_experience
+                        record.annual_salary = matched_ctc.present_ctc or record.annual_salary
+                        record.expected_ctc = matched_ctc.expected_ctc or record.expected_ctc
+                        record.notice_period = matched_ctc.notice_period or record.notice_period
+                    extracted_records.append(record)
+                except Exception as exc:
+                    extraction_errors.append(f"{uploaded_name}: {exc}")
+            st.session_state["candidate_extraction_records"] = extracted_records
+            st.session_state["candidate_extraction_errors"] = extraction_errors
+            st.session_state["candidate_extraction_batch_key"] = batch_key(sources, excel_bytes)
+
+    extraction_is_current = (
+        st.session_state.get("candidate_extraction_batch_key") == batch_key(sources, excel_bytes)
+    )
+    extraction_records = st.session_state.get("candidate_extraction_records", []) if extraction_is_current else []
+    extraction_errors = st.session_state.get("candidate_extraction_errors", []) if extraction_is_current else []
+    if extraction_records:
+        st.success(f"Generated candidate data for {len(extraction_records)} resume(s).")
+        import pandas as pd
+        extraction_df = pd.DataFrame(
+            [record.row() for record in extraction_records],
+            columns=[
+                "Candidate Name", "Qualification", "Current Company Name",
+                "Current Company Designation", "Current Location", "Total Experience",
+                "Annual Salary", "Expected CTC", "Notice Period",
+            ],
+        )
+        st.dataframe(extraction_df, width="stretch", hide_index=True)
+        download_col1, download_col2 = st.columns(2)
+        with download_col1:
+            st.download_button(
+                "Download sensitive Excel",
+                data=build_candidate_workbook(extraction_records, include_sensitive=True),
+                file_name="candidate_details_sensitive.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="download-candidate-extraction-sensitive",
+            )
+            st.caption("Includes phone number and email.")
+        with download_col2:
+            st.download_button(
+                "Download non-sensitive Excel",
+                data=build_candidate_workbook(extraction_records, include_sensitive=False),
+                file_name="candidate_details.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="download-candidate-extraction-standard",
+            )
+            st.caption("Excludes phone number and email.")
+    for extraction_error in extraction_errors:
+        st.warning(extraction_error)
 
 st.write(f"{len(sources)} PDF(s) and {len(candidates)} candidate row(s) ready.")
 logo_bytes = custom_logo.getvalue() if custom_logo else load_default_logo()
@@ -214,7 +294,7 @@ col_in, col_out = st.columns(2)
 with col_in:
     if preview_page < original_pages:
         st.subheader(f"Original (page {preview_page + 1})")
-        st.image(render_page_png(preview_bytes, preview_page), use_container_width=True)
+        st.image(render_page_png(preview_bytes, preview_page), width="stretch")
     else:
         st.subheader("Original")
         st.info("This page was added while writing CTC details.")
@@ -280,7 +360,7 @@ if preview_result and preview_result.get("bytes"):
     processed_page = min(preview_page, preview_result["report"].pages - 1)
     with col_out:
         st.subheader(f"Processed (page {processed_page + 1})")
-        st.image(render_page_png(preview_result["bytes"], processed_page), use_container_width=True)
+        st.image(render_page_png(preview_result["bytes"], processed_page), width="stretch")
 elif preview_result and preview_result.get("error"):
     with col_out:
         st.subheader("Processed")
