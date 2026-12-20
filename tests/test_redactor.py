@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 import sys
 from pathlib import Path
 
@@ -139,6 +140,48 @@ def test_redacts_mailto_link_with_label():
     finally:
         result.close()
     assert any("secret.person@company.com" in email for email in report.emails)
+
+
+def _fill_stroke_pdf() -> bytes:
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "HEADING LINE", fontsize=16)
+    page.insert_text((72, 100), "Email: jane.doe@example.com", fontsize=12)
+    raw = page.read_contents().decode("latin1")
+    raw = re.sub(r"(/[^\s]+)\s+([0-9.]+)\s+Tf", r"\1 \2 Tf 2 Tr 0.28 w", raw)
+    page.parent.update_stream(page.get_contents()[0], raw.encode("latin1"))
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def _dark_pixel_ratio(pdf_bytes: bytes) -> float:
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        pix = doc[0].get_pixmap(matrix=fitz.Matrix(2, 2), clip=fitz.Rect(60, 50, 260, 90), alpha=False)
+    finally:
+        doc.close()
+    samples = pix.samples
+    dark = sum(1 for i in range(0, len(samples), 3) if samples[i] < 80)
+    return dark / max(pix.width * pix.height, 1)
+
+
+def test_keeps_fill_stroke_text_weight():
+    pdf = _fill_stroke_pdf()
+    out, report = process_pdf(pdf)
+    text = extract_text(out)
+    assert "jane.doe@example.com" not in text
+    assert "HEADING LINE" in text
+    assert report.emails
+
+    doc = fitz.open(stream=out, filetype="pdf")
+    try:
+        content = doc[0].read_contents().decode("latin1", errors="ignore")
+    finally:
+        doc.close()
+    assert "2 Tr" in content or "2Tr" in content.replace(" ", "")
+    assert "0.28 w" in content or "0.28w" in content.replace(" ", "")
+    assert _dark_pixel_ratio(out) < _dark_pixel_ratio(pdf) * 1.25
 
 
 def test_rejects_scanned_pdf():

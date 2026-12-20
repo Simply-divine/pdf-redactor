@@ -535,8 +535,77 @@ def _text_stats(doc: fitz.Document) -> tuple[int, bool]:
     return chars, likely_scanned
 
 
+_W_RE = re.compile(r"([0-9.]+)\s+w\b")
+_FILL_STROKE_MODES = {"1", "2", "5", "6"}
+
+
+def _page_content_bytes(page: fitz.Page) -> bytes:
+    return page.read_contents() or b""
+
+
+def _set_page_contents(page: fitz.Page, data: bytes) -> None:
+    xrefs = page.get_contents()
+    if not xrefs:
+        return
+    page.parent.update_stream(xrefs[0], data)
+    for xref in xrefs[1:]:
+        page.parent.update_stream(xref, b" ")
+
+
+def _text_stroke_widths(page: fitz.Page) -> dict[tuple[str, str], str]:
+    text = _page_content_bytes(page).decode("latin1", errors="ignore")
+    widths: dict[tuple[str, str], str] = {}
+    font = ""
+    size = ""
+    for match in re.finditer(
+        r"/([^\s\[\]()<>/]+)\s+([0-9.]+)\s+Tf|([0-9.]+)\s+w\b|([0-9.]+)\s+Tr\b",
+        text,
+    ):
+        if match.group(1):
+            font, size = match.group(1), match.group(2)
+        elif match.group(3) and font:
+            widths[(font, size)] = match.group(3)
+    return widths
+
+
+def _restore_text_stroke_widths(page: fitz.Page, widths: dict[tuple[str, str], str]) -> None:
+    if not widths:
+        return
+    raw = _page_content_bytes(page)
+    text = raw.decode("latin1", errors="ignore")
+    if "Tr" not in text:
+        return
+
+    fallback = next(iter(widths.values()))
+    pieces: list[str] = []
+    last = 0
+    font = ""
+    size = ""
+    for match in re.finditer(
+        r"/([^\s\[\]()<>/]+)\s+([0-9.]+)\s+Tf|([0-9.]+)\s+Tr\b",
+        text,
+    ):
+        pieces.append(text[last:match.end()])
+        last = match.end()
+        if match.group(1):
+            font, size = match.group(1), match.group(2)
+            continue
+        if match.group(3) not in _FILL_STROKE_MODES:
+            continue
+        rest = text[last:last + 24]
+        if _W_RE.search(rest.split("Tj")[0].split("TJ")[0]):
+            continue
+        width = widths.get((font, size), fallback)
+        pieces.append(f" {width} w")
+    pieces.append(text[last:])
+    updated = "".join(pieces)
+    if updated != text:
+        _set_page_contents(page, updated.encode("latin1"))
+
+
 def _redact_page(page: fitz.Page, matches: list[SensitiveMatch]) -> int:
     count = 0
+    stroke_widths = _text_stroke_widths(page)
     for match in matches:
         for rect in match.rects:
             if rect.is_empty or not rect.is_valid:
@@ -545,6 +614,7 @@ def _redact_page(page: fitz.Page, matches: list[SensitiveMatch]) -> int:
             count += 1
     if count:
         page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+        _restore_text_stroke_widths(page, stroke_widths)
 
     # Drop leftover contact links even if the visible label was not an address.
     for link in list(page.get_links()):
@@ -787,7 +857,7 @@ def process_pdf(
             details_added=details_added,
             details_page=details_page,
         )
-        out = doc.tobytes(garbage=4, deflate=True, clean=True)
+        out = doc.tobytes(garbage=4, deflate=True, clean=False)
         return out, report
     finally:
         doc.close()
